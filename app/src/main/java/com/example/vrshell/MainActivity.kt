@@ -1,19 +1,26 @@
 package com.example.vrshell
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.graphics.*
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.*
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.os.*
+import android.util.DisplayMetrics
+import android.util.Size
 import android.view.*
+import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.Toast
 import dadb.AdbKeyPair
+import dadb.AdbShellResponse
 import dadb.Dadb
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -21,7 +28,7 @@ import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.*
 
-// Hidden virtual screen -> real apps -> drawn twice (one per eye) -> head-gaze cursor -> taps via local adb.
+// Camera passthrough + hidden virtual screen running real apps, drawn once per eye, driven by head gaze.
 class MainActivity : Activity(), SensorEventListener {
     companion object {
         const val W = 1280; const val H = 720; const val DPI = 240
@@ -30,37 +37,65 @@ class MainActivity : Activity(), SensorEventListener {
     private val apps = listOf(
         "Chrome" to "com.android.chrome", "YouTube" to "com.google.android.youtube",
         "Play Store" to "com.android.vending", "Photos" to "com.google.android.apps.photos",
-        "Gallery" to "com.sec.android.gallery3d", "Back" to "BACK", "Home" to "HOME")
+        "Gallery" to "com.sec.android.gallery3d", "Back" to "BACK", "Home" to "HOME",
+        "Up" to "UP", "Down" to "DOWN")
     private val holders = CopyOnWriteArrayList<SurfaceHolder>()
+    private val camHolders = CopyOnWriteArrayList<SurfaceHolder>()
     private val io = Executors.newSingleThreadExecutor()
+    private val camHandler by lazy { Handler(HandlerThread("cam").also { it.start() }.looper) }
     private var adb: Dadb? = null
     private var vd: VirtualDisplay? = null
     private var reader: ImageReader? = null
+    private var camDev: CameraDevice? = null
+    private var camId: String? = null
+    private var camSize = Size(1280, 960)
+    private var camStarting = false
     private var displayId = -1
     @Volatile private var frame: Bitmap? = null
     @Volatile private var base: FloatArray? = null
     @Volatile private var yaw = 0f
     @Volatile private var pitch = 0f
+    @Volatile private var status = "starting..."
     private var sx = 640f; private var sy = 500f
     private var ax = 0f; private var ay = 0f; private var t0 = 0L
+    private var armed = true
     @Volatile private var running = true
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 30f; textAlign = Paint.Align.CENTER }
+    private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 26f; textAlign = Paint.Align.CENTER }
+    private val sp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 24f; textAlign = Paint.Align.CENTER; setShadowLayer(4f, 0f, 0f, Color.BLACK) }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
+        chooseCamera()
+        val dm = DisplayMetrics(); windowManager.defaultDisplay.getRealMetrics(dm)
+        val eyeW = max(dm.widthPixels, dm.heightPixels) / 2
+        val upsideDown = windowManager.defaultDisplay.rotation == Surface.ROTATION_270
         val row = LinearLayout(this)
         repeat(2) {
-            val sv = SurfaceView(this)
-            sv.holder.addCallback(object : SurfaceHolder.Callback {
+            val eye = FrameLayout(this)
+            val cam = SurfaceView(this)
+            cam.holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) { h.setFixedSize(camSize.width, camSize.height); camHolders.add(h); startCamera() }
+                override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
+                override fun surfaceDestroyed(h: SurfaceHolder) { camHolders.remove(h) }
+            })
+            if (upsideDown) cam.rotation = 180f
+            eye.addView(cam, FrameLayout.LayoutParams(-1, eyeW * camSize.height / camSize.width, Gravity.CENTER))
+            val ov = SurfaceView(this)
+            ov.setZOrderMediaOverlay(true)
+            ov.holder.setFormat(PixelFormat.TRANSLUCENT)
+            ov.holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(h: SurfaceHolder) { holders.add(h) }
                 override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
                 override fun surfaceDestroyed(h: SurfaceHolder) { holders.remove(h) }
             })
-            row.addView(sv, LinearLayout.LayoutParams(0, -1, 1f))
+            eye.addView(ov, FrameLayout.LayoutParams(-1, -1))
+            row.addView(eye, LinearLayout.LayoutParams(0, -1, 1f))
         }
         setContentView(row)
         startDisplay(); connect()
@@ -68,6 +103,49 @@ class MainActivity : Activity(), SensorEventListener {
         sm.registerListener(this, sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR), SensorManager.SENSOR_DELAY_GAME)
         thread { while (running) { tick(); draw(); Thread.sleep(16) } }
     }
+
+    private fun chooseCamera() {
+        try {
+            val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+            for (id in cm.cameraIdList) {
+                val ch = cm.getCameraCharacteristics(id)
+                if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                camId = id
+                val sizes = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(SurfaceHolder::class.java)
+                camSize = sizes.filter { it.width <= 1280 && it.width * 3 == it.height * 4 }.maxByOrNull { it.width }
+                    ?: sizes.filter { it.width <= 1280 }.maxByOrNull { it.width } ?: sizes[0]
+                return
+            }
+        } catch (e: Exception) { status = "camera lookup: ${e.message}" }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startCamera() {
+        if (camHolders.size < 2 || camDev != null || camStarting || camId == null) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        camStarting = true
+        try {
+            (getSystemService(CAMERA_SERVICE) as CameraManager).openCamera(camId!!, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    camDev = d
+                    val surfaces = camHolders.map { it.surface }
+                    d.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(s: CameraCaptureSession) {
+                            val rq = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                            surfaces.forEach { rq.addTarget(it) }
+                            rq.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            s.setRepeatingRequest(rq.build(), null, camHandler)
+                        }
+                        override fun onConfigureFailed(s: CameraCaptureSession) { status = "camera session failed" }
+                    }, camHandler)
+                }
+                override fun onDisconnected(d: CameraDevice) { d.close(); camDev = null; camStarting = false }
+                override fun onError(d: CameraDevice, e: Int) { d.close(); camDev = null; camStarting = false; status = "camera error $e" }
+            }, camHandler)
+        } catch (e: Exception) { camStarting = false; status = "camera: ${e.message}" }
+    }
+
+    override fun onRequestPermissionsResult(c: Int, perms: Array<out String>, r: IntArray) { startCamera() }
 
     private fun startDisplay() {
         val r = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, 2)
@@ -93,11 +171,11 @@ class MainActivity : Activity(), SensorEventListener {
             adb = Dadb.create("localhost", 5555, AdbKeyPair.read(priv, pub))
             sh("settings put global force_resizable_activities 1")
             sh("settings put global enable_freeform_support 1")
-            toast("Connected. Look at a button and hold still.")
-        } catch (e: Exception) { toast("ADB failed: ${e.message}") }
+            status = "connected, virtual screen $displayId. Hold still on a button."
+        } catch (e: Exception) { status = "ADB failed: ${e.message}" }
     }
-    private fun sh(c: String) = try { adb?.shell(c) } catch (e: Exception) { null }
-    private fun toast(s: String) = runOnUiThread { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+    private fun sh(c: String): AdbShellResponse? = try { adb?.shell(c) } catch (e: Exception) { status = "shell error: ${e.message}"; null }
+    private fun out(r: AdbShellResponse?) = ((r?.output ?: "") + (r?.errorOutput ?: "")).replace("\n", " ").trim().take(80)
 
     override fun onSensorChanged(e: SensorEvent) {
         val m = FloatArray(9); SensorManager.getRotationMatrixFromVector(m, e.values)
@@ -123,8 +201,8 @@ class MainActivity : Activity(), SensorEventListener {
         val ty = (500 - PITCH_SIGN * pitch / 25f * 500).coerceIn(0f, 1000f)
         sx += (tx - sx) * .25f; sy += (ty - sy) * .25f
         val now = SystemClock.uptimeMillis()
-        if (hypot(sx - ax, sy - ay) > 40) { ax = sx; ay = sy; t0 = now }
-        if (now - t0 > 1200) { fire(sx, sy); t0 = now + 1000 }
+        if (hypot(sx - ax, sy - ay) > 40) { ax = sx; ay = sy; t0 = now; armed = true }
+        if (armed && now - t0 > 1200) { armed = false; fire(sx, sy) }
     }
 
     // Scene is 1280x1000: the phone screen sits at y 100..820, the app bar at y 850..940.
@@ -132,33 +210,49 @@ class MainActivity : Activity(), SensorEventListener {
         val id = displayId
         if (y in 100f..820f) {
             val dx = x.toInt(); val dy = (y - 100).toInt()
-            io.execute { sh("input -d $id tap $dx $dy") }
+            io.execute { val r = sh("input -d $id tap $dx $dy"); status = "tap $dx,$dy ${out(r)}" }
         } else if (y in 850f..940f) {
             val a = apps[(x / (1280f / apps.size)).toInt().coerceIn(0, apps.size - 1)]
             io.execute {
                 when (a.second) {
                     "BACK" -> sh("input -d $id keyevent 4")
                     "HOME" -> sh("input -d $id keyevent 3")
-                    else -> sh("am start --display $id -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${a.second}")
+                    "UP" -> sh("input -d $id swipe 640 250 640 550 300")
+                    "DOWN" -> sh("input -d $id swipe 640 550 640 250 300")
+                    else -> launch(a.second)
                 }
             }
         }
     }
 
+    private fun launch(pkg: String) {
+        val id = displayId
+        val r = sh("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg")
+        val comp = (r?.output ?: "").trim().lines().lastOrNull()?.trim() ?: ""
+        if (!comp.contains("/")) { status = "$pkg not found on this phone"; return }
+        val o = sh("am start --display $id -n $comp")
+        status = "open $comp: ${out(o)}"
+    }
+
     private fun draw() {
         val bmp = frame
-        val prog = ((SystemClock.uptimeMillis() - t0) / 1200f).coerceIn(0f, 1f)
+        val prog = if (armed) ((SystemClock.uptimeMillis() - t0) / 1200f).coerceIn(0f, 1f) else 0f
         for (h in holders) {
-            val c = h.lockCanvas() ?: continue
-            c.drawColor(Color.BLACK)
+            val c = (try { h.lockCanvas() } catch (e: Exception) { null }) ?: continue
+            c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
             val s = min(c.width / 1280f, c.height / 1000f)
             c.translate((c.width - 1280 * s) / 2, (c.height - 1000 * s) / 2); c.scale(s, s)
+            p.style = Paint.Style.FILL
             if (bmp != null) c.drawBitmap(bmp, Rect(0, 0, W, H), RectF(0f, 100f, 1280f, 820f), null)
+            else { p.color = Color.argb(110, 0, 0, 0); c.drawRect(0f, 100f, 1280f, 820f, p) }
+            p.style = Paint.Style.STROKE; p.strokeWidth = 3f; p.color = Color.argb(160, 92, 225, 230)
+            c.drawRect(0f, 100f, 1280f, 820f, p)
+            c.drawText(status.take(80), 640f, 70f, sp)
             val bw = 1280f / apps.size
             apps.forEachIndexed { i, a ->
                 p.style = Paint.Style.FILL; p.color = Color.argb(230, 28, 34, 46)
-                c.drawRoundRect(i * bw + 6, 850f, (i + 1) * bw - 6, 940f, 20f, 20f, p)
-                c.drawText(a.first, i * bw + bw / 2, 906f, tp)
+                c.drawRoundRect(i * bw + 4, 850f, (i + 1) * bw - 4, 940f, 20f, 20f, p)
+                c.drawText(a.first, i * bw + bw / 2, 904f, tp)
             }
             p.color = Color.rgb(92, 225, 230); p.style = Paint.Style.FILL; c.drawCircle(sx, sy, 10f, p)
             p.style = Paint.Style.STROKE; p.strokeWidth = 6f
@@ -167,5 +261,5 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
-    override fun onDestroy() { running = false; vd?.release(); reader?.close(); super.onDestroy() }
+    override fun onDestroy() { running = false; camDev?.close(); vd?.release(); reader?.close(); super.onDestroy() }
 }
