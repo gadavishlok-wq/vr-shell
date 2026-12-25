@@ -1,3 +1,5 @@
+import java.net.URL
+
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.example.vrshell"
@@ -23,10 +25,9 @@ tasks.register("downloadHandModel") {
     doLast {
         if (!modelFile.exists()) {
             modelFile.parentFile.mkdirs()
-            java.net.URL("https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
+            URL("https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
                 .openStream().use { i -> modelFile.outputStream().use { o -> i.copyTo(o) } }
         }
     }
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn("downloadHandModel") }
-
