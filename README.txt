@@ -10,6 +10,9 @@ SET UP THE PHONE (once; needs "SDK Platform-Tools" from developer.android.com on
 Developer options > USB debugging ON, connect by USB, run:  adb tcpip 5555   (repeat after every phone restart)
 
 USE IT
+HAND CONTROL: hold your hand up in front of the phone's rear camera (keep that camera uncovered in the headset).
+The cyan dot follows your index fingertip. Pinch thumb and index finger together to tap; pinch, move, release to scroll or drag.
+Head control still works when no hand is visible.
 The line at the top of the view shows what the app is doing, including errors.
 Look at an app button and hold still ~1.2 s to launch it. Hold still on the screen to tap (move to tap again).
 Up/Down scroll. Volume keys re-centre. If looking up moves the cursor down, set PITCH_SIGN = -1f.

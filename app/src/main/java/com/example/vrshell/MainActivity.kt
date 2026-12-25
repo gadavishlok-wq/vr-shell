@@ -12,6 +12,7 @@ import android.hardware.SensorManager
 import android.hardware.camera2.*
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.os.*
 import android.util.DisplayMetrics
@@ -19,6 +20,10 @@ import android.util.Size
 import android.view.*
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import dadb.AdbKeyPair
 import dadb.AdbShellResponse
 import dadb.Dadb
@@ -51,6 +56,15 @@ class MainActivity : Activity(), SensorEventListener {
     private var camSize = Size(1280, 960)
     private var camStarting = false
     private var displayId = -1
+    private var landmarker: HandLandmarker? = null
+    private var handReader: ImageReader? = null
+    private var eyeW = 1110; private var eyeH = 1080; private var camH = 832; private var upsideDown = false
+    @Volatile private var handX = 0f
+    @Volatile private var handY = 0f
+    @Volatile private var handPinch = false
+    @Volatile private var handSeen = 0L
+    private var wasPinch = false; private var pinching = false
+    private var px0 = 0f; private var py0 = 0f
     @Volatile private var frame: Bitmap? = null
     @Volatile private var base: FloatArray? = null
     @Volatile private var yaw = 0f
@@ -73,8 +87,9 @@ class MainActivity : Activity(), SensorEventListener {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
         chooseCamera()
         val dm = DisplayMetrics(); windowManager.defaultDisplay.getRealMetrics(dm)
-        val eyeW = max(dm.widthPixels, dm.heightPixels) / 2
-        val upsideDown = windowManager.defaultDisplay.rotation == Surface.ROTATION_270
+        eyeW = max(dm.widthPixels, dm.heightPixels) / 2; eyeH = min(dm.widthPixels, dm.heightPixels)
+        camH = eyeW * camSize.height / camSize.width
+        upsideDown = windowManager.defaultDisplay.rotation == Surface.ROTATION_270
         val row = LinearLayout(this)
         repeat(2) {
             val eye = FrameLayout(this)
@@ -98,7 +113,7 @@ class MainActivity : Activity(), SensorEventListener {
             row.addView(eye, LinearLayout.LayoutParams(0, -1, 1f))
         }
         setContentView(row)
-        startDisplay(); connect()
+        startDisplay(); connect(); loadHandModel()
         val sm = getSystemService(SENSOR_SERVICE) as SensorManager
         sm.registerListener(this, sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR), SensorManager.SENSOR_DELAY_GAME)
         thread { while (running) { tick(); draw(); Thread.sleep(16) } }
@@ -128,7 +143,15 @@ class MainActivity : Activity(), SensorEventListener {
             (getSystemService(CAMERA_SERVICE) as CameraManager).openCamera(camId!!, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     camDev = d
-                    val surfaces = camHolders.map { it.surface }
+                    val surfaces = camHolders.map { it.surface }.toMutableList()
+                    handReader?.close()
+                    val hs = handSize()
+                    val hr = ImageReader.newInstance(hs.width, hs.height, ImageFormat.YUV_420_888, 2)
+                    hr.setOnImageAvailableListener({ r ->
+                        val im = r.acquireLatestImage()
+                        if (im != null) { try { onHandFrame(im) } catch (e: Exception) { status = "hand: ${e.message}" } finally { im.close() } }
+                    }, camHandler)
+                    handReader = hr; surfaces.add(hr.surface)
                     d.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(s: CameraCaptureSession) {
                             val rq = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
@@ -197,6 +220,18 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun tick() {
+        val t = SystemClock.uptimeMillis()
+        if (t - handSeen < 300) {
+            sx += (handX - sx) * .5f; sy += (handY - sy) * .5f
+            armed = false; pinching = handPinch
+            if (handPinch && !wasPinch) { px0 = sx; py0 = sy }
+            if (!handPinch && wasPinch) {
+                if (hypot(sx - px0, sy - py0) > 70) swipe(px0, py0, sx, sy) else fire(px0, py0)
+            }
+            wasPinch = handPinch
+            return
+        }
+        wasPinch = false; pinching = false
         val tx = (640 + yaw / 35f * 640).coerceIn(0f, 1280f)
         val ty = (500 - PITCH_SIGN * pitch / 25f * 500).coerceIn(0f, 1000f)
         sx += (tx - sx) * .25f; sy += (ty - sy) * .25f
@@ -234,6 +269,64 @@ class MainActivity : Activity(), SensorEventListener {
         status = "open $comp: ${out(o)}"
     }
 
+    private fun handSize(): Size {
+        val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+        val sizes = cm.getCameraCharacteristics(camId!!).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+            .getOutputSizes(ImageFormat.YUV_420_888)
+        return sizes.filter { it.width <= 800 && it.width * camSize.height == it.height * camSize.width }.maxByOrNull { it.width }
+            ?: sizes.filter { it.width <= 800 }.maxByOrNull { it.width } ?: sizes.last()
+    }
+
+    private fun loadHandModel() = thread {
+        try {
+            landmarker = HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
+                .setRunningMode(RunningMode.VIDEO).setNumHands(1).build())
+        } catch (e: Exception) { status = "hand model: ${e.message}" }
+    }
+
+    // YUV camera frame -> small RGB bitmap (half size) for the hand tracker.
+    private fun yuvToBitmap(img: Image): Bitmap {
+        val w = img.width / 2; val h = img.height / 2
+        val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
+        val yb = yP.buffer; val ub = uP.buffer; val vb = vP.buffer
+        val px = IntArray(w * h)
+        for (j in 0 until h) for (i in 0 until w) {
+            val y = yb.get(j * 2 * yP.rowStride + i * 2 * yP.pixelStride).toInt() and 0xFF
+            val u = (ub.get(j * uP.rowStride + i * uP.pixelStride).toInt() and 0xFF) - 128
+            val v = (vb.get(j * vP.rowStride + i * vP.pixelStride).toInt() and 0xFF) - 128
+            val r = (y + 1.402f * v).toInt().coerceIn(0, 255)
+            val g = (y - 0.344f * u - 0.714f * v).toInt().coerceIn(0, 255)
+            val b = (y + 1.772f * u).toInt().coerceIn(0, 255)
+            px[j * w + i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun onHandFrame(img: Image) {
+        val lm = landmarker ?: return
+        val res = lm.detectForVideo(BitmapImageBuilder(yuvToBitmap(img)).build(), SystemClock.uptimeMillis())
+        val l = res.landmarks()
+        if (l.isEmpty()) return
+        val pts = l[0]
+        val ar = camSize.width.toFloat() / camSize.height
+        fun d(a: Int, b: Int) = hypot((pts[a].x() - pts[b].x()) * ar, pts[a].y() - pts[b].y())
+        var u = pts[8].x(); var v = pts[8].y()
+        if (upsideDown) { u = 1 - u; v = 1 - v }
+        val ex = u * eyeW; val ey = (eyeH - camH) / 2f + v * camH
+        val s = min(eyeW / 1280f, eyeH / 1000f)
+        handX = (ex - (eyeW - 1280 * s) / 2f) / s; handY = (ey - (eyeH - 1000 * s) / 2f) / s
+        handPinch = d(4, 8) < d(0, 9) * (if (handPinch) .55f else .38f)
+        if (handSeen == 0L) status = "hand found: pinch thumb and index to tap"
+        handSeen = SystemClock.uptimeMillis()
+    }
+
+    private fun swipe(x0: Float, y0: Float, x1: Float, y1: Float) {
+        if (y0 !in 100f..820f) return
+        val id = displayId
+        io.execute { sh("input -d $id swipe ${x0.toInt()} ${(y0 - 100).toInt()} ${x1.toInt()} ${(y1 - 100).toInt()} 300") }
+    }
+
     private fun draw() {
         val bmp = frame
         val prog = if (armed) ((SystemClock.uptimeMillis() - t0) / 1200f).coerceIn(0f, 1f) else 0f
@@ -254,12 +347,12 @@ class MainActivity : Activity(), SensorEventListener {
                 c.drawRoundRect(i * bw + 4, 850f, (i + 1) * bw - 4, 940f, 20f, 20f, p)
                 c.drawText(a.first, i * bw + bw / 2, 904f, tp)
             }
-            p.color = Color.rgb(92, 225, 230); p.style = Paint.Style.FILL; c.drawCircle(sx, sy, 10f, p)
+            p.color = if (pinching) Color.WHITE else Color.rgb(92, 225, 230); p.style = Paint.Style.FILL; c.drawCircle(sx, sy, if (pinching) 7f else 10f, p)
             p.style = Paint.Style.STROKE; p.strokeWidth = 6f
             c.drawArc(sx - 24, sy - 24, sx + 24, sy + 24, -90f, 360f * prog, false, p)
             h.unlockCanvasAndPost(c)
         }
     }
 
-    override fun onDestroy() { running = false; camDev?.close(); vd?.release(); reader?.close(); super.onDestroy() }
+    override fun onDestroy() { running = false; camDev?.close(); landmarker?.close(); handReader?.close(); vd?.release(); reader?.close(); super.onDestroy() }
 }

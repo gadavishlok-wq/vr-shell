@@ -11,4 +11,22 @@ android {
         }
     }
 }
-dependencies { implementation("dev.mobile:dadb:1.2.9") }
+dependencies {
+    implementation("dev.mobile:dadb:1.2.9")
+    implementation("com.google.mediapipe:tasks-vision:0.10.14")
+}
+
+// Download the hand-tracking model once, before the build packages assets.
+val modelFile = file("src/main/assets/hand_landmarker.task")
+tasks.register("downloadHandModel") {
+    outputs.file(modelFile)
+    doLast {
+        if (!modelFile.exists()) {
+            modelFile.parentFile.mkdirs()
+            java.net.URL("https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
+                .openStream().use { i -> modelFile.outputStream().use { o -> i.copyTo(o) } }
+        }
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn("downloadHandModel") }
+
